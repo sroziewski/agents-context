@@ -10,6 +10,7 @@ use ctx::embed_server::{self, RemoteEmbedder, SharedEmbedder};
 use ctx::hook;
 use ctx::queue::{IndexQueue, Target};
 use ctx::search::{Context, Query, Scope, format_results, format_sessions, parse_date};
+use ctx::startup::Startup;
 use ctx::{Sources, mcp};
 use embed::{Bgem3Embedder, Bgem3Options, Embedder, ModelSource, Provider};
 use ingest::{HfTokenizer, Progress, State};
@@ -385,8 +386,23 @@ async fn main() -> anyhow::Result<()> {
         Command::EmbedServer { addr, provider, model_dir, index_every } => {
             let dir = model_dir.unwrap_or_else(|| cfg.model_dir.clone());
             let model = model_name(&dir);
+            let boot = Startup::begin(&format!(
+                "model {} on {provider:?} · addr {addr} · qdrant {} · data {} · exe {}",
+                dir.display(),
+                cfg.qdrant_url,
+                cfg.data_dir.display(),
+                std::env::current_exe().unwrap_or_default().display(),
+            ));
+            let result: anyhow::Result<()> = async {
+            boot.step("check port");
+            ctx::startup::check_port(addr)?;
+            boot.step("load tokenizer");
             // Before the slow GPU load, and from the same directory as the model.
-            let counter = HfTokenizer::from_file(&dir.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
+            let tokenizer = dir.join("tokenizer.json");
+            let counter = HfTokenizer::from_file(&tokenizer)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("load {}", tokenizer.display()))?;
+            boot.step("load model");
             let t = Instant::now();
             let embedder = tokio::task::spawn_blocking(move || {
                 Bgem3Embedder::new(Bgem3Options {
@@ -397,6 +413,7 @@ async fn main() -> anyhow::Result<()> {
             })
             .await??;
             eprintln!("loaded {model} on {provider:?} in {:.1?}", t.elapsed());
+            boot.step("connect services");
             let shared = SharedEmbedder::new(Box::new(embedder));
             let summarizer: Option<Arc<dyn ingest::Summarizer>> = cfg.summaries.then(|| {
                 Arc::new(ctx::summarizer::ClaudeCli::new(
@@ -413,6 +430,12 @@ async fn main() -> anyhow::Result<()> {
             let confluence_store =
                 cfg.confluence().map(|_| Store::connect(&cfg.qdrant_url, cfg.qdrant_api_key.clone(), &cfg.confluence_collection, embed::BGEM3_DIM)).transpose()?.map(Arc::new);
             let sessions_store = Arc::new(connect_store(&cfg)?);
+            // Logged only: the daemon still serves embeddings while Qdrant is down.
+            match tokio::time::timeout(Duration::from_secs(5), sessions_store.count(&Default::default())).await {
+                Ok(Ok(n)) => ctx::startup::log(&format!("qdrant ok: {n} points in {}", cfg.collection)),
+                Ok(Err(e)) => ctx::startup::log(&format!("WARNING qdrant at {}: {e}", cfg.qdrant_url)),
+                Err(_) => ctx::startup::log(&format!("WARNING qdrant at {} did not answer within 5s", cfg.qdrant_url)),
+            }
             let counter: Arc<dyn ingest::TokenCounter + Send + Sync> = Arc::new(counter);
             // Always attached: whether to inject is decided by the hook on every prompt, so
             // `ctx inject on` needs no daemon restart.
@@ -462,7 +485,14 @@ async fn main() -> anyhow::Result<()> {
                 let which: embed::RerankModel = rerank_model.parse().map_err(embed::EmbedError::Model)?;
                 Ok(Box::new(embed::FastembedReranker::hub(which, 512, rerank_threads, 32, Some(rerank_cache.clone()))?) as Box<dyn embed::Reranker>)
             });
-            embed_server::serve(embed_server::daemon_router(shared, &model, Some(queue), Some(injector), cfg.rerank.then_some(reranker)), addr).await
+            boot.step("open port");
+            embed_server::serve(embed_server::daemon_router(shared, &model, Some(queue), Some(injector), cfg.rerank.then_some(reranker)), addr, || boot.ready(addr)).await
+            }
+            .await;
+            if let Err(e) = &result {
+                boot.failed(e);
+            }
+            result
         }
         Command::Hook { inject: true, .. } => {
             let payload = hook::read_stdin();

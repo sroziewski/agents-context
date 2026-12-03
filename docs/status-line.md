@@ -104,4 +104,6 @@ less.
   prompt in the same project.
 - **`ctx daemon down` won't go away**: `scripts/install.ps1` rebuilds, installs and
   restarts the daemon, and fails loudly if it can't start; see
-  `%LOCALAPPDATA%\agents-context\embed-server.log`.
+  `%LOCALAPPDATA%\agents-context\embed-server.log`. Look for `[daemon]` lines: each start logs
+  its steps and ends with `READY`, `FAILED` (with the step and the error) or `PANIC`. None of
+  these means the process was killed or crashed during the last step shown.

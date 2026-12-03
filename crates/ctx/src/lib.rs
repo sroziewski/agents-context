@@ -20,6 +20,7 @@ pub mod rank;
 pub mod redact;
 pub mod replay;
 pub mod search;
+pub mod startup;
 pub mod statusline;
 pub mod summarizer;
 pub mod teams;

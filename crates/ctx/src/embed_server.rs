@@ -375,9 +375,11 @@ impl embed::Reranker for RemoteReranker {
     }
 }
 
-pub async fn serve(router: Router, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+/// `on_ready` runs once the port is open.
+pub async fn serve(router: Router, addr: std::net::SocketAddr, on_ready: impl FnOnce()) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("embedding daemon listening on http://{addr}");
+    on_ready();
     axum::serve(listener, router).await?;
     Ok(())
 }

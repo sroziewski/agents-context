@@ -13,6 +13,9 @@ pub struct Config {
     pub state_path: PathBuf,
     /// Local bge-m3 export; its `tokenizer.json` is also what chunking counts tokens with.
     pub model_dir: PathBuf,
+    /// `CTX_EMBED_BATCH`: texts per forward pass of the daemon's model; unset picks a default
+    /// per provider (see `embed_batch_size`).
+    pub embed_batch: Option<usize>,
     pub claude_dir: PathBuf,
     pub opencode_db: PathBuf,
     /// `CTX_SUMMARIES=off` disables session summaries.
@@ -146,6 +149,13 @@ impl Config {
         Self::from_env(|k| std::env::var(k).ok())
     }
 
+    /// Texts per forward pass. On DirectML the default is 4: the first OpenCode backfill sent
+    /// 16 × 512-token batches through the fp32 model on a 4 GB GTX 1650 and hung the GPU
+    /// (DXGI 0x887A0006, then 0x887A0005 for every later call until a restart).
+    pub fn embed_batch_size(&self, gpu: bool) -> usize {
+        self.embed_batch.unwrap_or(if gpu { 4 } else { 16 })
+    }
+
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let path = |key: &str, default: PathBuf| get(key).map(PathBuf::from).unwrap_or(default);
@@ -163,6 +173,7 @@ impl Config {
             embed_url: get("CTX_EMBED_URL").unwrap_or_else(|| "http://127.0.0.1:7997".into()),
             state_path: path("CTX_STATE", data.join("state.db")),
             model_dir: path("CTX_MODEL_DIR", PathBuf::from(r"D:\dev\my\agents-context\models\bge-m3-fp32")),
+            embed_batch: get("CTX_EMBED_BATCH").and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0),
             claude_dir: path("CTX_CLAUDE_DIR", home.join(".claude").join("projects")),
             opencode_db: path("CTX_OPENCODE_DB", home.join(".local/share/opencode/opencode.db")),
             summaries: !get("CTX_SUMMARIES").is_some_and(|v| v.eq_ignore_ascii_case("off")),
@@ -362,6 +373,18 @@ fn edit_env_values(path: &std::path::Path, edits: &[(&str, Option<&str>)]) -> st
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn embed_batch_defaults_per_provider_and_can_be_overridden() {
+        let unset = Config::from_env(|_| None);
+        assert_eq!((unset.embed_batch_size(true), unset.embed_batch_size(false)), (4, 16));
+        let set = Config::from_env(|k| (k == "CTX_EMBED_BATCH").then(|| " 2 ".into()));
+        assert_eq!((set.embed_batch_size(true), set.embed_batch_size(false)), (2, 2));
+        for bad in ["0", "-1", "lots", ""] {
+            let c = Config::from_env(|k| (k == "CTX_EMBED_BATCH").then(|| bad.into()));
+            assert_eq!(c.embed_batch_size(true), 4, "{bad:?} falls back to the default");
+        }
+    }
 
     #[test]
     fn defaults_point_at_local_services() {

@@ -76,6 +76,69 @@ impl Embedder for SharedEmbedder {
     }
 }
 
+/// DXGI_ERROR_DEVICE_REMOVED / _HUNG / _RESET as ONNX Runtime's DirectML provider reports them.
+const DEVICE_LOST: [&str; 3] = ["887A0005", "887A0006", "887A0007"];
+
+/// True when the GPU behind the model is gone: every later call on that ONNX session fails the
+/// same way, so the only way back is a new session.
+pub fn is_device_lost(e: &embed::EmbedError) -> bool {
+    matches!(e, embed::EmbedError::Model(m) if DEVICE_LOST.iter().any(|code| m.to_ascii_uppercase().contains(code)))
+}
+
+pub type EmbedderFactory = Box<dyn Fn() -> embed::Result<Box<dyn Embedder>> + Send>;
+
+/// Reloads the model when the GPU is lost and retries the batch once. Without it one DirectML
+/// hang (a long backfill on the 4 GB GTX 1650 triggers them) failed every embedding, search and
+/// injection until someone restarted the daemon.
+pub struct Recovering {
+    make: EmbedderFactory,
+    inner: Option<Box<dyn Embedder>>,
+    dim: usize,
+}
+
+impl Recovering {
+    pub fn new(make: EmbedderFactory) -> embed::Result<Self> {
+        let inner = make()?;
+        Ok(Self { dim: inner.dim(), inner: Some(inner), make })
+    }
+
+    fn reload(&mut self) -> embed::Result<&mut Box<dyn Embedder>> {
+        // Drop the dead session first: the GPU has no room for a second copy of the weights.
+        self.inner = None;
+        let t = std::time::Instant::now();
+        match (self.make)() {
+            Ok(e) => {
+                eprintln!("[embed] model reloaded in {:.1?}", t.elapsed());
+                Ok(self.inner.insert(e))
+            }
+            Err(e) => {
+                eprintln!("[embed] model reload failed: {e}");
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Embedder for Recovering {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn embed(&mut self, texts: &[&str]) -> embed::Result<Vec<Embedding>> {
+        let inner = match self.inner.as_mut() {
+            Some(inner) => inner,
+            None => self.reload()?, // an earlier reload failed: try again
+        };
+        match inner.embed(texts) {
+            Err(e) if is_device_lost(&e) => {
+                eprintln!("[embed] GPU device lost, reloading the model: {}", e.to_string().lines().next().unwrap_or_default());
+                self.reload()?.embed(texts)
+            }
+            other => other,
+        }
+    }
+}
+
 /// Builds the reranker on first use. Returns a boxed model so the daemon and tests share the
 /// route: production passes a factory that loads the CPU cross-encoder; tests pass one that
 /// returns a [`embed::HashReranker`].
@@ -387,6 +450,113 @@ pub async fn serve(router: Router, addr: std::net::SocketAddr, on_ready: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fails with the given errors (one per call, in order), then embeds with a hash model.
+    struct Flaky {
+        id: usize,
+        errors: Vec<embed::EmbedError>,
+        calls: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Embedder for Flaky {
+        fn dim(&self) -> usize {
+            8
+        }
+
+        fn embed(&mut self, texts: &[&str]) -> embed::Result<Vec<Embedding>> {
+            self.calls.lock().unwrap().push(self.id);
+            if !self.errors.is_empty() {
+                return Err(self.errors.remove(0));
+            }
+            embed::HashEmbedder::new(8).embed(texts)
+        }
+    }
+
+    const HUNG: &str = "ONNX session error: DML GPU readback failed with HRESULT 0x887A0006: The GPU will not respond";
+    const REMOVED: &str = "ONNX session error: D:\\a\\ExecutionProvider.cpp(972) Exception(2) 887A0005 The GPU device instance has been suspended";
+
+    /// A factory whose n-th model (0-based) gets `plan[n]` as its errors; `None` makes loading fail.
+    fn recovering(plan: Vec<Option<Vec<embed::EmbedError>>>) -> (embed::Result<Recovering>, Arc<Mutex<Vec<usize>>>, Arc<Mutex<usize>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let loads = Arc::new(Mutex::new(0));
+        let plan = Mutex::new(plan);
+        let (c, l) = (calls.clone(), loads.clone());
+        let make: EmbedderFactory = Box::new(move || {
+            let mut n = l.lock().unwrap();
+            let id = *n;
+            *n += 1;
+            match plan.lock().unwrap().get_mut(id).map(std::mem::take) {
+                Some(Some(errors)) => Ok(Box::new(Flaky { id, errors, calls: c.clone() }) as Box<dyn Embedder>),
+                Some(None) => Err(embed::EmbedError::Model("load failed".into())),
+                None => Ok(Box::new(Flaky { id, errors: vec![], calls: c.clone() })),
+            }
+        });
+        (Recovering::new(make), calls, loads)
+    }
+
+    fn model_err(m: &str) -> embed::EmbedError {
+        embed::EmbedError::Model(m.into())
+    }
+
+    #[test]
+    fn device_lost_errors_are_recognised_and_others_are_not() {
+        assert!(is_device_lost(&model_err(HUNG)));
+        assert!(is_device_lost(&model_err(REMOVED)));
+        assert!(is_device_lost(&model_err("hresult 0x887a0007")));
+        assert!(!is_device_lost(&model_err("input too long")));
+        assert!(!is_device_lost(&model_err("HRESULT 0x80070057")));
+        assert!(!is_device_lost(&embed::EmbedError::CountMismatch { expected: 2, got: 1 }));
+    }
+
+    #[test]
+    fn a_lost_device_reloads_the_model_and_retries_the_batch_once() {
+        let (r, calls, loads) = recovering(vec![Some(vec![model_err(HUNG)])]);
+        let mut r = r.unwrap();
+        let out = r.embed(&["a", "b"]).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].dense, embed::HashEmbedder::new(8).embed_one("a").unwrap().dense, "retry embeds the same batch");
+        assert_eq!(*loads.lock().unwrap(), 2);
+        assert_eq!(*calls.lock().unwrap(), [0, 1], "failed on the first model, succeeded on the reloaded one");
+        r.embed(&["c"]).unwrap();
+        assert_eq!(*loads.lock().unwrap(), 2, "a healthy model is not reloaded again");
+    }
+
+    #[test]
+    fn other_errors_pass_through_without_a_reload() {
+        let (r, calls, loads) = recovering(vec![Some(vec![model_err("input too long")])]);
+        let mut r = r.unwrap();
+        assert!(matches!(r.embed(&["a"]), Err(embed::EmbedError::Model(m)) if m == "input too long"));
+        assert_eq!(*loads.lock().unwrap(), 1);
+        assert_eq!(*calls.lock().unwrap(), [0]);
+        assert!(r.embed(&["a"]).is_ok(), "the same model serves the next call");
+    }
+
+    #[test]
+    fn a_device_lost_again_after_the_reload_is_returned_and_the_next_call_reloads() {
+        let (r, calls, loads) = recovering(vec![Some(vec![model_err(HUNG)]), Some(vec![model_err(REMOVED), model_err(REMOVED)])]);
+        let mut r = r.unwrap();
+        assert!(matches!(r.embed(&["a"]), Err(e) if is_device_lost(&e)), "only one retry per call");
+        assert_eq!(*loads.lock().unwrap(), 2);
+        assert!(r.embed(&["a"]).is_ok());
+        assert_eq!(*loads.lock().unwrap(), 3);
+        assert_eq!(*calls.lock().unwrap(), [0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn a_failed_reload_is_retried_on_the_next_call() {
+        let (r, _calls, loads) = recovering(vec![Some(vec![model_err(HUNG)]), None]);
+        let mut r = r.unwrap();
+        assert!(matches!(r.embed(&["a"]), Err(embed::EmbedError::Model(m)) if m == "load failed"));
+        assert_eq!(r.dim(), 8, "dim survives without a loaded model");
+        assert!(r.embed(&["a"]).is_ok());
+        assert_eq!(*loads.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_model_that_fails_to_load_at_start_is_an_error() {
+        let (r, _, _) = recovering(vec![None]);
+        assert!(r.is_err());
+    }
     use embed::{HashEmbedder, Reranker};
 
     async fn spawn(model: &str) -> String {

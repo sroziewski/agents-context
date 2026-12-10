@@ -404,15 +404,18 @@ async fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("load {}", tokenizer.display()))?;
             boot.step("load model");
             let t = Instant::now();
-            let embedder = tokio::task::spawn_blocking(move || {
+            let batch_size = cfg.embed_batch_size(provider == Provider::DirectMl);
+            let make: ctx::embed_server::EmbedderFactory = Box::new(move || {
                 Bgem3Embedder::new(Bgem3Options {
-                    model: ModelSource::OnnxDir(dir),
+                    model: ModelSource::OnnxDir(dir.clone()),
                     provider,
+                    batch_size,
                     ..Default::default()
                 })
-            })
-            .await??;
-            eprintln!("loaded {model} on {provider:?} in {:.1?}", t.elapsed());
+                .map(|e| Box::new(e) as Box<dyn Embedder>)
+            });
+            let embedder = tokio::task::spawn_blocking(move || ctx::embed_server::Recovering::new(make)).await??;
+            eprintln!("loaded {model} on {provider:?} (batch {batch_size}) in {:.1?}", t.elapsed());
             boot.step("connect services");
             let shared = SharedEmbedder::new(Box::new(embedder));
             let summarizer: Option<Arc<dyn ingest::Summarizer>> = cfg.summaries.then(|| {

@@ -215,6 +215,7 @@ All in `%APPDATA%\agents-context\.env` (quote Windows paths with single quotes).
 | `CTX_INJECT_CHATS` | `off` | Let those Teams threads include your private chats (needs `CTX_INJECT_TEAMS`) |
 | `CTX_INJECT_MIN_SCORE` | code default | Minimum score for a chunk to be injected |
 | `CTX_INJECT_MAX_TOKENS` | code default | Token budget for the injected block |
+| `CTX_PROJECT_GROUPS` | empty | Folders (`,` or `;` separated) whose repos count as one project for inject and for MCP searches of the current project, e.g. `d:/dev/helpdesk;d:/dev/sedn/sedn26` |
 | `CTX_HANDOFF` | `on` | After `/clear`, hand the cleared session over to the new one |
 | `CTX_STATUS_WARN` | `50` | Status line: context usage (%) shown in yellow |
 | `CTX_STATUS_CRIT` | `75` | Status line: context usage (%) shown in red, with the `/clear` hint |
@@ -235,7 +236,9 @@ All in `%APPDATA%\agents-context\.env` (quote Windows paths with single quotes).
 
 The `.env` is re-read by the daemon each run, so `ctx redact add` and inject
 setting changes apply without a restart. Injection scope stays within the current
-project unless a query explicitly asks for `all` or another project.
+project unless a query explicitly asks for `all` or another project. A project inside a
+`CTX_PROJECT_GROUPS` folder searches the whole group: every indexed project under that
+folder, the innermost group winning when groups nest.
 
 ---
 

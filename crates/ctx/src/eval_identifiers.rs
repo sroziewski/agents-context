@@ -281,7 +281,7 @@ pub async fn run_fused(
         let sparse = ctx.search_embedded(&vectors[&c.id], &leg(SearchMode::Sparse)).await?.turns.iter().map(|h| h.id).collect();
         let project = match scope_of(c) {
             Scope::Project(p) => Some(p),
-            Scope::All => None,
+            Scope::Projects(_) | Scope::All => None,
         };
         let lexical = bm25.search(&c.query, project.as_deref(), POOL as usize);
         legs_of.insert(c.id.as_str(), [dense, sparse, lexical]);

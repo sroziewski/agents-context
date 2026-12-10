@@ -59,6 +59,9 @@ pub struct Config {
     /// working directory.
     pub rerank_cache_dir: PathBuf,
     pub inject: crate::inject::InjectConfig,
+    /// `CTX_PROJECT_GROUPS`: folders whose repos count as one project for auto-inject and for
+    /// MCP searches of the current project (see `sources::project::scope_of`).
+    pub project_groups: Vec<String>,
     /// After `/clear`, hand the cleared session over to the new one (`CTX_HANDOFF`, default on).
     pub handoff: bool,
     /// Status-line context thresholds in percent (`CTX_STATUS_WARN` / `CTX_STATUS_CRIT`).
@@ -214,6 +217,7 @@ impl Config {
                 teams_min_score: number("CTX_INJECT_TEAMS_MIN_SCORE", crate::inject::DEFAULT_TEAMS_MIN_SCORE as f64) as f32,
                 max_tokens: number("CTX_INJECT_MAX_TOKENS", crate::inject::DEFAULT_MAX_TOKENS as f64) as usize,
             },
+            project_groups: sources::project::parse_groups(get("CTX_PROJECT_GROUPS").as_deref().unwrap_or("")),
             handoff: on("CTX_HANDOFF", true),
             status_warn: number("CTX_STATUS_WARN", 50.0),
             status_crit: number("CTX_STATUS_CRIT", 75.0),
@@ -275,10 +279,19 @@ pub fn parse_mode(v: Option<&str>) -> store::SearchMode {
 /// loaded the file once at start, and dotenvy never overrides a variable already set, so
 /// re-loading would keep the old values.
 pub fn fresh_inject(env_file: &std::path::Path) -> crate::inject::InjectConfig {
+    fresh(env_file).inject
+}
+
+/// [`Config::project_groups`] re-read from `env_file`, as [`fresh_inject`] does.
+pub fn fresh_project_groups(env_file: &std::path::Path) -> Vec<String> {
+    fresh(env_file).project_groups
+}
+
+fn fresh(env_file: &std::path::Path) -> Config {
     let text = std::fs::read_to_string(env_file).unwrap_or_default();
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let file: std::collections::HashMap<String, String> = dotenvy::from_read_iter(text.as_bytes()).filter_map(Result::ok).collect();
-    Config::from_env(|k| file.get(k).cloned().or_else(|| std::env::var(k).ok())).inject
+    Config::from_env(|k| file.get(k).cloned().or_else(|| std::env::var(k).ok()))
 }
 
 /// Parses "HH:MM,HH:MM" into `(hour, minute)` pairs, dropping malformed entries. Sorted and

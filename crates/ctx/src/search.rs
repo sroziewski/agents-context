@@ -13,6 +13,8 @@ use crate::rank::Recency;
 pub enum Scope {
     /// One project key (see `sources::project::key`).
     Project(String),
+    /// Several project keys: a project group (see `sources::project::scope_of`).
+    Projects(Vec<String>),
     All,
 }
 
@@ -223,6 +225,7 @@ fn scope_filter(scope: &Scope, kind: &str) -> SearchFilter {
     let f = SearchFilter::default().eq("kind", kind);
     match scope {
         Scope::Project(p) => f.eq("project", p.clone()),
+        Scope::Projects(ps) => f.any_of("project", ps.clone()),
         Scope::All => f,
     }
 }

@@ -169,6 +169,8 @@ pub struct ContextServer {
     /// Project key of the directory the agent was started in.
     current_project: String,
     state_path: PathBuf,
+    /// `CTX_PROJECT_GROUPS`: a session search of a project covers its whole group.
+    project_groups: Vec<String>,
     teams: Option<crate::teams::TeamsSearch>,
     mode: store::SearchMode,
     recency: crate::rank::Recency,
@@ -189,6 +191,7 @@ impl ContextServer {
             ctx,
             current_project,
             state_path,
+            project_groups: Vec::new(),
             teams: None,
             mode: store::SearchMode::Hybrid,
             recency: crate::rank::Recency::OFF,
@@ -231,6 +234,25 @@ impl ContextServer {
     }
 
     /// Lexical legs for identifier queries, in both `search_sessions` and deep search.
+    pub fn with_project_groups(mut self, groups: Vec<String>) -> Self {
+        self.project_groups = groups;
+        self
+    }
+
+    /// Session scope for `project`: its whole group when it lies in one, else the project. An
+    /// unreadable state DB narrows it to the project alone.
+    fn project_scope(&self, project: String) -> Scope {
+        if self.project_groups.is_empty() {
+            return Scope::Project(project);
+        }
+        let known: Vec<String> = ingest::State::open(&self.state_path)
+            .and_then(|s| s.per_project())
+            .map(|rows| rows.into_iter().map(|(p, ..)| p).collect())
+            .unwrap_or_default();
+        let mut projects = sources::project::scope_of(&project, &self.project_groups, &known);
+        if projects.len() == 1 { Scope::Project(projects.remove(0)) } else { Scope::Projects(projects) }
+    }
+
     pub fn with_lexical(mut self, lexical: crate::lexical::Lexical) -> Self {
         self.lexical = lexical;
         self
@@ -327,8 +349,8 @@ impl ContextServer {
     fn scope(&self, scope: Option<&str>, project: Option<&str>) -> Result<Scope, String> {
         match (scope.map(str::to_ascii_lowercase).as_deref(), project) {
             (Some("all"), _) => Ok(Scope::All),
-            (None | Some("project"), Some(p)) => Ok(Scope::Project(project_key(p)?)),
-            (None | Some("project"), None) => Ok(Scope::Project(self.current_project.clone())),
+            (None | Some("project"), Some(p)) => Ok(self.project_scope(project_key(p)?)),
+            (None | Some("project"), None) => Ok(self.project_scope(self.current_project.clone())),
             (Some(other), _) => Err(format!("unknown scope {other:?}; use \"project\" or \"all\"")),
         }
     }

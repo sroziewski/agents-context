@@ -186,3 +186,24 @@ async fn a_responsive_daemon_still_injects_within_the_remaining_budget() {
     let v: Value = serde_json::from_str(&out.expect("context is injected")).unwrap();
     assert_eq!(v["hookSpecificOutput"]["additionalContext"], "session mock · 2026-10-01: the fix");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_group_shares_summaries_between_its_repos_and_nobody_else() {
+    let e = indexed(FIXTURES).await;
+    let req = || ctx::inject::ContextRequest {
+        prompt: "how did we fix the directml gpu hang timeout".into(),
+        cwd: ALPHA.into(),
+        session_id: "current".into(),
+        client: "opencode".into(),
+    };
+
+    let grouped = injector(&e, 0.5).with_project_groups(vec!["z:/work".into()], e.cfg.state_path.clone());
+    let resp = grouped.context(&req()).await.unwrap();
+    assert!(resp.sessions.contains(&"beta-gpu".to_owned()), "a sibling repo in the group is searched: {resp:?}");
+    assert!(resp.sessions.contains(&"gpu-hang".to_owned()), "the repo's own sessions stay: {resp:?}");
+
+    let own_group = injector(&e, 0.5).with_project_groups(vec!["z:/work/alpha".into()], e.cfg.state_path.clone());
+    let resp = own_group.context(&req()).await.unwrap();
+    assert!(!resp.sessions.contains(&"beta-gpu".to_owned()), "a repo outside the group stays out: {resp:?}");
+    assert!(resp.sessions.contains(&"gpu-hang".to_owned()), "{resp:?}");
+}

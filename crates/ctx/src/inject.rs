@@ -143,6 +143,10 @@ pub struct Injector {
     /// When set, the inject settings are re-read from this `.env` on every prompt, so the
     /// daemon follows edits without a restart.
     pub env_file: Option<PathBuf>,
+    /// Project groups (`CTX_PROJECT_GROUPS`); re-read from `env_file` on every prompt when set.
+    pub project_groups: Vec<String>,
+    /// State DB listing the indexed projects, so a group can be expanded to its members.
+    pub state_path: Option<PathBuf>,
     seen: Mutex<Seen>,
 }
 
@@ -196,12 +200,47 @@ impl Injector {
         config: InjectConfig,
         redact_file: PathBuf,
     ) -> Self {
-        Self { sessions, teams, embedder, counter, recency, config, redact_file, env_file: None, seen: Mutex::default() }
+        Self {
+            sessions,
+            teams,
+            embedder,
+            counter,
+            recency,
+            config,
+            redact_file,
+            env_file: None,
+            project_groups: Vec::new(),
+            state_path: None,
+            seen: Mutex::default(),
+        }
     }
 
     pub fn with_env_file(mut self, path: PathBuf) -> Self {
         self.env_file = Some(path);
         self
+    }
+
+    pub fn with_project_groups(mut self, groups: Vec<String>, state_path: PathBuf) -> Self {
+        self.project_groups = groups;
+        self.state_path = Some(state_path);
+        self
+    }
+
+    /// Project keys a prompt from `project` searches: its whole group when it lies in one
+    /// (see `sources::project::scope_of`). An unreadable state DB narrows it to `project` alone.
+    fn projects_for(&self, project: &str) -> Vec<String> {
+        let groups = self.env_file.as_deref().map_or_else(|| self.project_groups.clone(), crate::config::fresh_project_groups);
+        if groups.is_empty() {
+            return vec![project.to_owned()];
+        }
+        let known: Vec<String> = self
+            .state_path
+            .as_deref()
+            .and_then(|p| ingest::State::open(p).ok())
+            .and_then(|s| s.per_project().ok())
+            .map(|rows| rows.into_iter().map(|(p, ..)| p).collect())
+            .unwrap_or_default();
+        sources::project::scope_of(project, &groups, &known)
     }
 
     fn current_config(&self) -> InjectConfig {
@@ -228,7 +267,7 @@ impl Injector {
         .await?
     }
 
-    /// Summaries of `project` (and Teams threads when `teams` is set) scoring at least
+    /// Summaries of `projects` (and Teams threads when `teams` is set) scoring at least
     /// `min_score`, best first after the recency factor, without `exclude_session` and without
     /// ids `skip` rejects (`s:<session>`, `t:<thread>`). Skipped ones are removed before the cut,
     /// so an already injected session makes room for the next one instead of taking its slot.
@@ -236,14 +275,14 @@ impl Injector {
     pub async fn select(
         &self,
         query: &Embedding,
-        project: &str,
+        projects: &[String],
         exclude_session: &str,
         min_score: f32,
         teams: Option<TeamsGate>,
         now_ms: i64,
         skip: &(dyn Fn(&str) -> bool + Sync),
     ) -> anyhow::Result<Selection> {
-        let filter = SearchFilter::default().eq("kind", "summary").eq("project", project);
+        let filter = SearchFilter::default().eq("kind", "summary").any_of("project", projects.to_vec());
         // Room for the conversation's own summary and for already injected ones.
         let pool = self.recency.pool(MAX_SESSIONS as u64 * 3 + 1);
         let hits = self.sessions.search(query, &filter, pool, SearchMode::Dense).await?;
@@ -290,7 +329,7 @@ impl Injector {
         if !worth_searching(&req.prompt) {
             return Ok(ContextResponse::default());
         }
-        let project = sources::project::key(&req.cwd);
+        let projects = self.projects_for(&sources::project::key(&req.cwd));
         let Some(query) = self.embed(&req.prompt).await? else {
             eprintln!("[inject] embedder busy with indexing; prompt goes without context");
             return Ok(ContextResponse::default());
@@ -298,7 +337,7 @@ impl Injector {
         let now = jiff::Timestamp::now().as_millisecond();
         let sel = {
             let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner()).snapshot(&req.session_id);
-            self.select(&query, &project, &req.session_id, config.min_score, config.teams_gate(), now, &|id| seen.contains(id)).await?
+            self.select(&query, &projects, &req.session_id, config.min_score, config.teams_gate(), now, &|id| seen.contains(id)).await?
         };
         let redactor = Redactor::from_file(&self.redact_file)?;
         let resp = render(&sel, self.counter.as_ref(), config.max_tokens, &redactor);

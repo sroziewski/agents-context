@@ -32,10 +32,102 @@ pub fn normalise(path: &str) -> String {
     if trimmed.ends_with(':') { format!("{trimmed}/") } else { trimmed.to_owned() }
 }
 
+/// Project groups from `CTX_PROJECT_GROUPS`: folders such as `d:/dev/helpdesk` holding several
+/// repos that are one piece of work. Comma or semicolon separated, normalised, empty and
+/// duplicate entries dropped.
+pub fn parse_groups(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = s.split([',', ';']).map(str::trim).filter(|g| !g.is_empty()).map(normalise).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// True when `project` is `group` itself or lies below it. Matches whole path segments only:
+/// `d:/dev/helpdesk-wt` is not inside `d:/dev/helpdesk`.
+pub fn in_group(project: &str, group: &str) -> bool {
+    project == group || project.strip_prefix(group).is_some_and(|rest| rest.starts_with('/') || group.ends_with('/'))
+}
+
+/// The projects a search from `project` covers: when it lies in a group, every `known` project
+/// in that group (nested groups: the innermost one wins), otherwise `project` alone. `project`
+/// itself is always included, even before it has anything indexed. Sorted, no duplicates.
+pub fn scope_of(project: &str, groups: &[String], known: &[String]) -> Vec<String> {
+    let group = groups.iter().filter(|g| in_group(project, g)).max_by_key(|g| g.len());
+    let mut out = vec![project.to_owned()];
+    if let Some(g) = group {
+        out.extend(known.iter().filter(|p| in_group(p, g)).cloned());
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_groups_normalises_and_splits_on_comma_and_semicolon() {
+        assert_eq!(parse_groups(r" D:\dev\helpdesk\ ; d:/dev/sedn/sedn26,,D:/DEV/HELPDESK"), strings(&["d:/dev/helpdesk", "d:/dev/sedn/sedn26"]));
+        assert!(parse_groups("").is_empty());
+        assert!(parse_groups(" ; , ").is_empty());
+    }
+
+    #[test]
+    fn in_group_matches_whole_segments_only() {
+        assert!(in_group("d:/dev/helpdesk", "d:/dev/helpdesk"));
+        assert!(in_group("d:/dev/helpdesk/zsun-help-ui-v2", "d:/dev/helpdesk"));
+        assert!(!in_group("d:/dev/helpdesk-wt", "d:/dev/helpdesk"));
+        assert!(!in_group("d:/dev", "d:/dev/helpdesk"));
+        assert!(in_group("d:/dev", "d:/"));
+    }
+
+    #[test]
+    fn scope_of_a_grouped_repo_covers_the_whole_group() {
+        let groups = strings(&["d:/dev/helpdesk", "d:/dev/sedn/sedn26"]);
+        let known = strings(&[
+            "d:/dev/helpdesk",
+            "d:/dev/helpdesk/zsun-help-backend",
+            "d:/dev/helpdesk/zsun-help-ui-v2",
+            "d:/dev/helpdesk-wt",
+            "d:/dev/sedn/sedn22",
+            "d:/dev/sedn/sedn26/sedn-auth",
+            "d:/dev/atlassian",
+        ]);
+        let expected = strings(&["d:/dev/helpdesk", "d:/dev/helpdesk/zsun-help-backend", "d:/dev/helpdesk/zsun-help-ui-v2"]);
+        assert_eq!(scope_of("d:/dev/helpdesk/zsun-help-ui-v2", &groups, &known), expected);
+        assert_eq!(scope_of("d:/dev/helpdesk", &groups, &known), expected);
+        assert_eq!(scope_of("d:/dev/sedn/sedn26", &groups, &known), strings(&["d:/dev/sedn/sedn26", "d:/dev/sedn/sedn26/sedn-auth"]));
+    }
+
+    #[test]
+    fn scope_of_an_ungrouped_project_is_the_project_alone() {
+        let groups = strings(&["d:/dev/helpdesk"]);
+        let known = strings(&["d:/dev/helpdesk/a", "d:/dev/sedn/sedn22", "d:/dev/sedn/sedn22/x"]);
+        assert_eq!(scope_of("d:/dev/sedn/sedn22", &groups, &known), strings(&["d:/dev/sedn/sedn22"]));
+        assert_eq!(scope_of("d:/dev/helpdesk-wt", &groups, &known), strings(&["d:/dev/helpdesk-wt"]));
+        assert_eq!(scope_of("d:/dev/x", &[], &known), strings(&["d:/dev/x"]));
+    }
+
+    #[test]
+    fn scope_of_keeps_a_new_project_with_nothing_indexed() {
+        let groups = strings(&["d:/dev/helpdesk"]);
+        let known = strings(&["d:/dev/helpdesk/a"]);
+        assert_eq!(scope_of("d:/dev/helpdesk/new", &groups, &known), strings(&["d:/dev/helpdesk/a", "d:/dev/helpdesk/new"]));
+    }
+
+    #[test]
+    fn scope_of_uses_the_innermost_group() {
+        let groups = strings(&["d:/dev/sedn", "d:/dev/sedn/sedn26"]);
+        let known = strings(&["d:/dev/sedn/sedn22", "d:/dev/sedn/sedn26/a"]);
+        assert_eq!(scope_of("d:/dev/sedn/sedn26/b", &groups, &known), strings(&["d:/dev/sedn/sedn26/a", "d:/dev/sedn/sedn26/b"]));
+        assert_eq!(scope_of("d:/dev/sedn/sedn22", &groups, &known), strings(&["d:/dev/sedn/sedn22", "d:/dev/sedn/sedn26/a"]));
+    }
 
     #[test]
     fn normalise_unifies_separators_case_and_trailing_slash() {

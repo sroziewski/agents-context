@@ -450,7 +450,9 @@ async fn main() -> anyhow::Result<()> {
                 cfg.recency,
                 cfg.inject,
                 cfg.redact_file.clone(),
-            ).with_env_file(Config::env_file()));
+            )
+            .with_env_file(Config::env_file())
+            .with_project_groups(cfg.project_groups.clone(), cfg.state_path.clone()));
             let runner = ctx::daemon_runner(
                 cfg.clone(),
                 sessions_store,
@@ -864,7 +866,7 @@ async fn main() -> anyhow::Result<()> {
             let project_dir = project.clone().map(PathBuf::from);
             let key = match scope(false, project) {
                 Scope::Project(k) => k,
-                Scope::All => unreachable!("scope(false, _) is always a project"),
+                Scope::Projects(_) | Scope::All => unreachable!("scope(false, _) is always a project"),
             };
             let pending = ctx::memories::pending_path(&cfg.data_dir, &key);
             let memory_dir = || {
@@ -953,7 +955,8 @@ async fn main() -> anyhow::Result<()> {
             let mut server = mcp::ContextServer::new(ctx, mcp::current_project(), cfg.state_path.clone())
                 .with_teams(teams)
                 .with_ranking(cfg.search_mode, cfg.recency)
-                .with_lexical(cfg.lexical);
+                .with_lexical(cfg.lexical)
+                .with_project_groups(cfg.project_groups.clone());
             if cfg.rerank {
                 server = server.with_rerank(cfg.embed_url.clone(), cfg.rerank_pool);
             }
@@ -1075,7 +1078,8 @@ async fn injector(cfg: &Config) -> anyhow::Result<ctx::inject::Injector> {
         cfg.recency,
         cfg.inject,
         cfg.redact_file.clone(),
-    ))
+    )
+    .with_project_groups(cfg.project_groups.clone(), cfg.state_path.clone()))
 }
 
 async fn context(cfg: &Config) -> anyhow::Result<Context> {

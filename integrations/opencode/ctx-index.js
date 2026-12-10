@@ -1,25 +1,31 @@
 /**
- * ctx-index: when an OpenCode session goes idle, ask the agents-context daemon to re-index
- * OpenCode sessions so they become searchable through the `ctx` MCP server.
+ * ctx-index (OpenCode 2 server plugin): when a session finishes a turn, ask the agents-context
+ * daemon to re-index OpenCode sessions so they become searchable through the `ctx` MCP server.
  *
  * Installed by copying into ~/.config/opencode/plugins/. The daemon debounces and coalesces
  * requests and runs a periodic sync anyway, so a missed or failed request only delays indexing.
  *
- * Only the plugin itself is exported: OpenCode invokes every exported function as a plugin.
+ * OpenCode 2 loads only the default export ({ id, setup }) and never emits v1's `session.idle`;
+ * a finished turn ends in one of the session.execution.* events below, whatever its outcome.
  */
 const DAEMON = process.env.CTX_EMBED_URL ?? "http://127.0.0.1:7997"
 
-export const CtxIndex = async (_input, injectedFetch) => {
-  // Tests inject a fetch; if OpenCode ever passes a second argument, it must not replace fetch.
-  const fetchImpl = typeof injectedFetch === "function" ? injectedFetch : fetch
-  let last = 0
-  const request = async () => {
-    // Both hook styles below can fire for the same idle event.
+export const TURN_END_EVENTS = [
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+]
+
+/** A request function that posts at most one index request per `minGapMs`. */
+export function indexer(fetchImpl, minGapMs = 5000) {
+  let last = -Infinity
+  return async () => {
+    // A DEEP run ends many subagent turns within seconds; one request covers them all.
     const now = Date.now()
-    if (now - last < 5000) return false
+    if (now - last < minGapMs) return false
     last = now
     try {
-      await fetchImpl(`${DAEMON}/index`, {
+      await (fetchImpl ?? fetch)(`${DAEMON}/index`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ source: "opencode" }),
@@ -27,14 +33,34 @@ export const CtxIndex = async (_input, injectedFetch) => {
       })
       return true
     } catch {
-      // Daemon down or restarting — never break the session over indexing.
+      // Daemon down or restarting: never break the session over indexing.
       return false
     }
   }
+}
+
+export function createPlugin({ fetch: fetchImpl, minGapMs } = {}) {
   return {
-    "session.idle": request,
-    event: async ({ event }) => {
-      if (event?.type === "session.idle") return request()
+    id: "ctx-index",
+    setup(ctx) {
+      const request = indexer(fetchImpl, minGapMs)
+      const stop = new AbortController()
+      // Not awaited: setup must return, the subscription lives until OpenCode disposes the plugin.
+      const done = (async () => {
+        try {
+          for await (const _ of ctx.event.subscribe({ types: TURN_END_EVENTS, signal: stop.signal })) {
+            void request()
+          }
+        } catch {
+          // Subscription torn down (shutdown, reload): nothing to clean up.
+        }
+      })()
+      return () => {
+        stop.abort()
+        return done
+      }
     },
   }
 }
+
+export default createPlugin()

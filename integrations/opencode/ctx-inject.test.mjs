@@ -3,7 +3,9 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 
-import * as plugin from "./ctx-inject.js"
+import plugin, { createPlugin } from "./ctx-inject.js"
+
+const CONTEXT = "<past-sessions>\ngist\n</past-sessions>"
 
 /** A fetch that returns the given /context response and records requests. */
 const recorder = (context) => {
@@ -15,85 +17,114 @@ const recorder = (context) => {
   return { calls, fetchImpl }
 }
 
-const userParts = (text) => [{ type: "text", text }]
+/** Sets the plugin up against a fake ctx and returns the registered `prompt` hook. */
+const promptHook = async (fetchImpl, location = { directory: "D:/dev/helpdesk" }) => {
+  const hooks = []
+  const ctx = { location, session: { hook: async (name, fn) => hooks.push({ name, fn }) } }
+  await createPlugin({ fetch: fetchImpl }).setup(ctx)
+  assert.deepEqual(hooks.map((h) => h.name), ["prompt"])
+  return hooks[0].fn
+}
 
-test("exports only the plugin function", () => {
-  assert.deepEqual(Object.keys(plugin), ["CtxInject"])
+/** The payload OpenCode's SessionPrompt.prepare passes to the `prompt` hook. */
+const payload = (text, sessionID = "ses_1") => ({
+  sessionID,
+  messageID: "msg_1",
+  prompt: { text, files: undefined, agents: undefined, skills: undefined },
+  metadata: undefined,
+  delivery: "steer",
 })
 
-test("appends exactly one synthetic part carrying the context", async () => {
-  const { calls, fetchImpl } = recorder("<past-sessions>\ngist\n</past-sessions>")
-  const hooks = await plugin.CtxInject({ worktree: "D:/dev/helpdesk" }, fetchImpl)
-  const parts = userParts("how did we restore the prod database")
-  const out = { message: { id: "msg_1", sessionID: "ses_1" }, parts }
-  await hooks["chat.message"]({ sessionID: "ses_1", messageID: "msg_1" }, out)
+test("default export is the v2 plugin definition the loader requires", () => {
+  assert.equal(plugin.id, "ctx-inject")
+  assert.equal(typeof plugin.setup, "function")
+})
 
-  assert.equal(parts.length, 2)
-  const added = parts[1]
-  assert.equal(added.synthetic, true)
-  assert.equal(added.type, "text")
-  assert.match(added.text, /past-sessions/)
-  assert.equal(added.sessionID, "ses_1")
-  // request shape
+test("appends the context block after the user's own text", async () => {
+  const { calls, fetchImpl } = recorder(CONTEXT)
+  const hook = await promptHook(fetchImpl)
+  const input = payload("how did we restore the prod database")
+  assert.equal(await hook(input), true)
+
+  assert.equal(input.prompt.text, `how did we restore the prod database\n\n${CONTEXT}`)
   assert.equal(calls.length, 1)
   assert.match(calls[0].url, /\/context$/)
-  const body = JSON.parse(calls[0].init.body)
-  assert.equal(body.client, "opencode")
-  assert.equal(body.cwd, "D:/dev/helpdesk")
-  assert.equal(body.session_id, "ses_1")
-  assert.equal(body.prompt, "how did we restore the prod database")
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    prompt: "how did we restore the prod database",
+    cwd: "D:/dev/helpdesk",
+    session_id: "ses_1",
+    client: "opencode",
+  })
 })
 
-test("adds nothing for an empty context response", async () => {
-  const { fetchImpl } = recorder("")
-  const hooks = await plugin.CtxInject({}, fetchImpl)
-  const parts = userParts("some question here")
-  await hooks["chat.message"]({ sessionID: "s" }, { parts })
-  assert.equal(parts.length, 1)
+test("leaves the rest of the payload untouched", async () => {
+  const { fetchImpl } = recorder(CONTEXT)
+  const hook = await promptHook(fetchImpl)
+  const files = [{ uri: "file:///x.rs" }]
+  const input = { ...payload("explain this file"), prompt: { text: "explain this file", files, agents: [], skills: [] } }
+  await hook(input)
+  assert.equal(input.prompt.files, files)
+  assert.equal(input.delivery, "steer")
+  assert.equal(input.sessionID, "ses_1")
 })
 
-test("skips slash commands, empty prompts, and synthetic-only messages", async () => {
-  const { calls, fetchImpl } = recorder("<past-sessions>x</past-sessions>")
-  const hooks = await plugin.CtxInject({}, fetchImpl)
-  for (const parts of [userParts("/compact keep notes"), userParts("   "), [{ type: "text", text: "nudge", synthetic: true }]]) {
-    await hooks["chat.message"]({ sessionID: "s" }, { parts })
-    assert.equal(parts.length, parts.filter((p) => !p.synthetic || p.text === "nudge").length) // unchanged
+test("adds nothing for an empty or whitespace context", async () => {
+  for (const context of ["", "   \n", null]) {
+    const { fetchImpl } = recorder(context)
+    const hook = await promptHook(fetchImpl)
+    const input = payload("some question here")
+    assert.equal(await hook(input), false)
+    assert.equal(input.prompt.text, "some question here")
   }
-  assert.equal(calls.length, 0, "no /context call for trivial prompts")
 })
 
-test("the prompt joins only the user's own text parts", async () => {
+test("skips slash commands, empty prompts and prompts that already carry a block", async () => {
+  const { calls, fetchImpl } = recorder(CONTEXT)
+  const hook = await promptHook(fetchImpl)
+  for (const text of ["/compact keep notes", "   ", "", `question\n\n${CONTEXT}`]) {
+    const input = payload(text)
+    assert.equal(await hook(input), false)
+    assert.equal(input.prompt.text, text)
+  }
+  assert.equal(calls.length, 0, "no /context call for these prompts")
+})
+
+test("a payload without a prompt text is ignored", async () => {
+  const { calls, fetchImpl } = recorder(CONTEXT)
+  const hook = await promptHook(fetchImpl)
+  for (const input of [undefined, {}, { prompt: {} }, { prompt: { text: 42 } }]) assert.equal(await hook(input), false)
+  assert.equal(calls.length, 0)
+})
+
+test("without a location the search is sent with an empty cwd", async () => {
   const { calls, fetchImpl } = recorder("")
-  const hooks = await plugin.CtxInject({}, fetchImpl)
-  const parts = [
-    { type: "text", text: "first line" },
-    { type: "file", filename: "x.rs" },
-    { type: "text", text: "second line", synthetic: true },
-    { type: "text", text: "third line" },
-  ]
-  await hooks["chat.message"]({ sessionID: "s" }, { parts })
-  assert.equal(JSON.parse(calls[0].init.body).prompt, "first line\nthird line")
+  const hook = await promptHook(fetchImpl, null)
+  const { sessionID: _, ...withoutSession } = payload("a question")
+  await hook(withoutSession)
+  const body = JSON.parse(calls[0].init.body)
+  assert.equal(body.cwd, "")
+  assert.equal(body.session_id, "")
 })
 
 test("never throws when the daemon is down or the response is bad", async () => {
-  const down = await plugin.CtxInject({}, async () => {
+  const down = await promptHook(async () => {
     throw new TypeError("fetch failed")
   })
-  const parts = userParts("a real question")
-  await down["chat.message"]({ sessionID: "s" }, { parts })
-  assert.equal(parts.length, 1)
+  const a = payload("a real question")
+  assert.equal(await down(a), false)
+  assert.equal(a.prompt.text, "a real question")
 
-  const bad = await plugin.CtxInject({}, async () => new Response("not json", { status: 200 }))
-  const parts2 = userParts("another question")
-  await bad["chat.message"]({ sessionID: "s" }, { parts2: undefined, parts: parts2 })
-  assert.equal(parts2.length, 1)
+  const bad = await promptHook(async () => new Response("not json", { status: 200 }))
+  const b = payload("another question")
+  assert.equal(await bad(b), false)
+  assert.equal(b.prompt.text, "another question")
 })
 
 test("a non-ok status is ignored", async () => {
-  const hooks = await plugin.CtxInject({}, async () => new Response("nope", { status: 404 }))
-  const parts = userParts("a real question")
-  await hooks["chat.message"]({ sessionID: "s" }, { parts })
-  assert.equal(parts.length, 1)
+  const hook = await promptHook(async () => new Response(JSON.stringify({ context: CONTEXT }), { status: 503 }))
+  const input = payload("a real question")
+  assert.equal(await hook(input), false)
+  assert.equal(input.prompt.text, "a real question")
 })
 
 test("reaches a real HTTP endpoint and attaches its context", async () => {
@@ -108,11 +139,11 @@ test("reaches a real HTTP endpoint and attaches its context", async () => {
   })
   await new Promise((r) => server.listen(0, "127.0.0.1", r))
   const { port } = server.address()
-  const hooks = await plugin.CtxInject({ directory: "D:/dev/x" }, (url, init) => fetch(url.replace(/http:\/\/[^/]+/, `http://127.0.0.1:${port}`), init))
-  const parts = userParts("real question")
-  await hooks["chat.message"]({ sessionID: "ses_9" }, { parts })
+  const hook = await promptHook((url, init) => fetch(url.replace(/http:\/\/[^/]+/, `http://127.0.0.1:${port}`), init), { directory: "D:/dev/x" })
+  const input = payload("real question", "ses_9")
+  await hook(input)
   server.close()
   assert.equal(body.client, "opencode")
-  assert.equal(parts.length, 2)
-  assert.match(parts[1].text, /real/)
+  assert.equal(body.cwd, "D:/dev/x")
+  assert.equal(input.prompt.text, "real question\n\n<past-sessions>real</past-sessions>")
 })

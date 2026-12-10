@@ -16,10 +16,10 @@ pub fn summarise(name: &str, input: &Value) -> ToolCall {
     let path = field(&["file_path", "filePath", "notebook_path", "path"]);
     let lower = name.to_ascii_lowercase();
     let detail = match lower.as_str() {
-        "bash" | "powershell" => field(&["description"]).or(field(&["command"])),
+        "bash" | "powershell" | "shell" => field(&["description"]).or(field(&["command"])),
         "read" | "edit" | "write" | "multiedit" | "notebookedit" | "patch" => path,
         "grep" | "glob" => field(&["pattern"]),
-        "agent" | "task" => field(&["description", "subagent_type"]),
+        "agent" | "task" | "subagent" => field(&["description", "subagent_type", "agent"]),
         "webfetch" => field(&["url"]),
         "websearch" => field(&["query"]),
         _ => None,
@@ -78,6 +78,24 @@ mod tests {
         assert_eq!(with.summary, "Bash Run tests");
         let without = summarise("bash", &json!({"command": "npm test\nsecond line"}));
         assert_eq!(without.summary, "bash npm test");
+    }
+
+    #[test]
+    fn opencode_2_shell_and_subagent_are_summarised() {
+        let shell = summarise("shell", &json!({"command": "mvn test", "workdir": "D:/x"}));
+        assert_eq!(shell.summary, "shell mvn test");
+        assert!(shell.edited_file.is_none());
+        assert_eq!(summarise("shell", &json!({"command": "mvn test", "description": "Run tests"})).summary, "shell Run tests");
+        let sub = summarise("subagent", &json!({"agent": "explore", "description": "Find counter logic", "prompt": "long"}));
+        assert_eq!(sub.summary, "subagent Find counter logic");
+        assert_eq!(summarise("subagent", &json!({"agent": "explore", "prompt": "long"})).summary, "subagent explore");
+    }
+
+    #[test]
+    fn opencode_2_path_input_is_understood() {
+        let t = summarise("edit", &json!({"path": "src/a.rs", "oldString": "a", "newString": "b"}));
+        assert_eq!(t.summary, "edit src/a.rs");
+        assert_eq!(t.edited_file.as_deref(), Some("src/a.rs"));
     }
 
     #[test]
